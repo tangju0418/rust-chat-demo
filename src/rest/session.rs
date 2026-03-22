@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
+use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 
 use crate::schema::common::ErrorResponse;
@@ -21,16 +22,43 @@ pub fn router() -> Router<Arc<SqlitePool>> {
         .route("/api/sessions/{id}", delete(delete_session))
 }
 
-async fn list_sessions(State(pool): State<Arc<SqlitePool>>) -> impl IntoResponse {
-    let rows = match sqlx::query(
-        "SELECT id, title, created_at, updated_at
-         FROM sessions
-         ORDER BY updated_at DESC
-         LIMIT 20",
-    )
-    .fetch_all(pool.as_ref())
-    .await
-    {
+#[derive(Deserialize, Default)]
+struct ListSessionsQuery {
+    keyword: Option<String>,
+}
+
+async fn list_sessions(
+    State(pool): State<Arc<SqlitePool>>,
+    Query(query): Query<ListSessionsQuery>,
+) -> impl IntoResponse {
+    let keyword = query
+        .keyword
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let rows = match if keyword.is_empty() {
+        sqlx::query(
+            "SELECT id, title, created_at, updated_at
+             FROM sessions
+             ORDER BY updated_at DESC
+             LIMIT 20",
+        )
+        .fetch_all(pool.as_ref())
+        .await
+    } else {
+        let pattern = format!("%{keyword}%");
+        sqlx::query(
+            "SELECT id, title, created_at, updated_at
+             FROM sessions
+             WHERE title LIKE ? COLLATE NOCASE
+             ORDER BY updated_at DESC
+             LIMIT 20",
+        )
+        .bind(pattern)
+        .fetch_all(pool.as_ref())
+        .await
+    } {
         Ok(rows) => rows,
         Err(err) => return internal_error(format!("failed to list sessions: {err}")).into_response(),
     };

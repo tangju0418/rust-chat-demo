@@ -3,6 +3,9 @@ const state = {
   sessionTitle: "欢迎使用 AI 对话",
   sessions: [],
   messages: [],
+  searchKeyword: "",
+  loadingSessions: false,
+  loadingMessages: false,
   sending: false,
   deleting: false,
   contextMenuSessionId: null,
@@ -12,6 +15,7 @@ const state = {
 
 const els = {
   newChatBtn: document.getElementById("new-chat-btn"),
+  searchInput: document.getElementById("search-input"),
   sessionList: document.getElementById("session-list"),
   messageList: document.getElementById("message-list"),
   emptyState: document.getElementById("empty-state"),
@@ -50,6 +54,18 @@ function bindEvents() {
     resetToNewChat();
     showStatus("已切换到新建会话");
     els.chatInput.focus();
+  });
+
+  els.searchInput.addEventListener("input", () => {
+    state.searchKeyword = els.searchInput.value;
+  });
+
+  els.searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      state.searchKeyword = els.searchInput.value;
+      loadSessions(state.sessionId);
+    }
   });
 
   els.chatForm.addEventListener("submit", async (event) => {
@@ -111,8 +127,15 @@ function bindEvents() {
 }
 
 async function loadSessions(selectId) {
+  const keyword = state.searchKeyword.trim();
+  const url = keyword
+    ? `/api/sessions?keyword=${encodeURIComponent(keyword)}`
+    : "/api/sessions";
+  let errorMessage = "";
+  state.loadingSessions = true;
+  render();
   try {
-    const response = await fetchJson("/api/sessions");
+    const response = await fetchJson(url);
     state.sessions = Array.isArray(response) ? response : [];
     if (selectId) {
       const match = state.sessions.find((item) => item.id === selectId);
@@ -126,12 +149,22 @@ async function loadSessions(selectId) {
         state.sessionTitle = current.title;
       }
     }
-    renderSessions();
-    render();
   } catch (error) {
     state.sessions = [];
-    renderSessions(error.message || "加载会话失败");
-    showStatus(error.message || "加载会话失败", "error");
+    errorMessage = error.message || "加载会话失败";
+    showStatus(errorMessage, "error");
+  } finally {
+    state.loadingSessions = false;
+    if (errorMessage) {
+      renderSearch();
+      renderSessions(errorMessage);
+      renderMessages();
+      renderComposer();
+      renderDeleteModal();
+      renderHeaderActions();
+      els.chatTitle.textContent = state.sessionTitle || "欢迎使用 AI 对话";
+      return;
+    }
     render();
   }
 }
@@ -141,6 +174,7 @@ async function selectSession(sessionId, options = {}) {
   state.sessionId = sessionId;
   const current = state.sessions.find((item) => item.id === sessionId);
   state.sessionTitle = current ? current.title : "会话详情";
+  state.loadingMessages = true;
   render();
   try {
     const messages = await fetchJson(`/api/sessions/${sessionId}/messages`);
@@ -159,6 +193,9 @@ async function selectSession(sessionId, options = {}) {
     state.messages = [];
     showStatus(error.message || "加载会话消息失败", "error");
     render();
+  } finally {
+    state.loadingMessages = false;
+    renderMessages();
   }
 }
 
@@ -236,6 +273,7 @@ async function deleteSession(sessionId) {
 }
 
 function render() {
+  renderSearch();
   renderSessions();
   renderMessages();
   renderComposer();
@@ -244,14 +282,28 @@ function render() {
   els.chatTitle.textContent = state.sessionTitle || "欢迎使用 AI 对话";
 }
 
+function renderSearch() {
+  els.searchInput.disabled = false;
+  if (els.searchInput.value !== state.searchKeyword) {
+    els.searchInput.value = state.searchKeyword;
+  }
+}
+
 function renderSessions(errorMessage) {
   if (errorMessage) {
     els.sessionList.innerHTML = `<div class="error-text">${escapeHtml(errorMessage)}</div>`;
     return;
   }
 
+  if (state.loadingSessions) {
+    els.sessionList.innerHTML = '<div class="loading-text">加载中...</div>';
+    return;
+  }
+
   if (state.sessions.length === 0) {
-    els.sessionList.innerHTML = '<div class="empty-list">暂无会话，点击“新建会话”开始。</div>';
+    els.sessionList.innerHTML = state.searchKeyword.trim()
+      ? '<div class="empty-list">没有匹配的历史会话。</div>'
+      : '<div class="empty-list">暂无会话，点击“新建会话”开始。</div>';
     return;
   }
 
@@ -277,6 +329,11 @@ function renderSessions(errorMessage) {
 
 function renderMessages() {
   els.messageList.innerHTML = "";
+  if (state.loadingMessages) {
+    els.emptyState.classList.add("hidden");
+    els.messageList.innerHTML = '<div class="loading-text">加载消息中...</div>';
+    return;
+  }
   if (state.messages.length === 0) {
     els.emptyState.classList.remove("hidden");
     return;
@@ -309,6 +366,7 @@ function renderComposer() {
 
 function renderHeaderActions() {
   els.headerDeleteBtn.classList.toggle("hidden", !state.sessionId);
+  els.headerDeleteBtn.disabled = state.deleting || state.loadingMessages;
 }
 
 function openContextMenu(x, y, sessionId) {
