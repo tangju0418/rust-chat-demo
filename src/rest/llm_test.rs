@@ -1,13 +1,16 @@
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::Value;
+use sqlx::SqlitePool;
 
 use crate::infra::llm::LlmClient;
 use crate::schema::llm_test::ErrorResponse;
 
-pub fn router() -> Router {
+pub fn router() -> Router<Arc<SqlitePool>> {
     Router::new().route("/llm-test", post(llm_test))
 }
 

@@ -1,13 +1,15 @@
+use std::sync::Arc;
 use std::collections::HashMap;
 
 use axum::extract::Query;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
+use sqlx::SqlitePool;
 
 use crate::schema::echo::EchoResponse;
 
-pub fn router() -> Router {
+pub fn router() -> Router<Arc<SqlitePool>> {
     Router::new().route("/echo", get(echo))
 }
 

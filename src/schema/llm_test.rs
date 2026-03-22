@@ -1,6 +1,1 @@
-use serde::Serialize;
-
-#[derive(Serialize)]
-pub struct ErrorResponse {
-    pub error: String,
-}
+pub use crate::schema::common::ErrorResponse;
