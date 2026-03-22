@@ -8,3 +8,10 @@ pub struct MessageItem {
     pub content: String,
     pub created_at: i64,
 }
+
+#[derive(Serialize)]
+pub struct MessageListResponse {
+    pub items: Vec<MessageItem>,
+    pub has_more: bool,
+    pub count: i64,
+}

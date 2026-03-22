@@ -7,3 +7,10 @@ pub struct SessionListItem {
     pub created_at: i64,
     pub updated_at: i64,
 }
+
+#[derive(Serialize)]
+pub struct SessionListResponse {
+    pub items: Vec<SessionListItem>,
+    pub has_more: bool,
+    pub count: i64,
+}

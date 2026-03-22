@@ -9,8 +9,11 @@ use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 
 use crate::schema::common::ErrorResponse;
-use crate::schema::message::MessageItem;
-use crate::schema::session::SessionListItem;
+use crate::schema::message::{MessageItem, MessageListResponse};
+use crate::schema::session::{SessionListItem, SessionListResponse};
+
+const SESSION_PAGE_SIZE: usize = 20;
+const MESSAGE_PAGE_SIZE: usize = 10;
 
 pub fn router() -> Router<Arc<SqlitePool>> {
     Router::new()
@@ -25,6 +28,12 @@ pub fn router() -> Router<Arc<SqlitePool>> {
 #[derive(Deserialize, Default)]
 struct ListSessionsQuery {
     keyword: Option<String>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct ListMessagesQuery {
+    offset: Option<usize>,
 }
 
 async fn list_sessions(
@@ -36,14 +45,37 @@ async fn list_sessions(
         .unwrap_or_default()
         .trim()
         .to_string();
+    let offset = query.offset.unwrap_or(0) as i64;
+    let limit = (SESSION_PAGE_SIZE + 1) as i64;
+    let count = match if keyword.is_empty() {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions")
+            .fetch_one(pool.as_ref())
+            .await
+    } else {
+        let pattern = format!("%{keyword}%");
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)
+             FROM sessions
+             WHERE title LIKE ? COLLATE NOCASE",
+        )
+        .bind(pattern)
+        .fetch_one(pool.as_ref())
+        .await
+    } {
+        Ok(count) => count,
+        Err(err) => return internal_error(format!("failed to count sessions: {err}")).into_response(),
+    };
 
     let rows = match if keyword.is_empty() {
         sqlx::query(
             "SELECT id, title, created_at, updated_at
              FROM sessions
              ORDER BY updated_at DESC
-             LIMIT 20",
+             LIMIT ?
+             OFFSET ?",
         )
+        .bind(limit)
+        .bind(offset)
         .fetch_all(pool.as_ref())
         .await
     } else {
@@ -53,9 +85,12 @@ async fn list_sessions(
              FROM sessions
              WHERE title LIKE ? COLLATE NOCASE
              ORDER BY updated_at DESC
-             LIMIT 20",
+             LIMIT ?
+             OFFSET ?",
         )
         .bind(pattern)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(pool.as_ref())
         .await
     } {
@@ -63,8 +98,12 @@ async fn list_sessions(
         Err(err) => return internal_error(format!("failed to list sessions: {err}")).into_response(),
     };
 
-    let mut items = Vec::with_capacity(rows.len());
+    let has_more = rows.len() > SESSION_PAGE_SIZE;
+    let mut items = Vec::with_capacity(rows.len().min(SESSION_PAGE_SIZE));
     for row in rows {
+        if items.len() >= SESSION_PAGE_SIZE {
+            break;
+        }
         let item = match map_session_row(&row) {
             Ok(item) => item,
             Err(err) => return internal_error(format!("failed to decode session row: {err}")).into_response(),
@@ -72,12 +111,21 @@ async fn list_sessions(
         items.push(item);
     }
 
-    (StatusCode::OK, Json(items)).into_response()
+    (
+        StatusCode::OK,
+        Json(SessionListResponse {
+            items,
+            has_more,
+            count,
+        }),
+    )
+        .into_response()
 }
 
 async fn get_session_messages(
     State(pool): State<Arc<SqlitePool>>,
     Path(id): Path<String>,
+    Query(query): Query<ListMessagesQuery>,
 ) -> impl IntoResponse {
     let exists = match sqlx::query("SELECT 1 FROM sessions WHERE id = ? LIMIT 1")
         .bind(&id)
@@ -94,18 +142,28 @@ async fn get_session_messages(
         return not_found(format!("session not found: {id}")).into_response();
     }
 
+    let offset = query.offset.unwrap_or(0) as i64;
+    let limit = (MESSAGE_PAGE_SIZE + 1) as i64;
+    let count = match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id = ?")
+        .bind(&id)
+        .fetch_one(pool.as_ref())
+        .await
+    {
+        Ok(count) => count,
+        Err(err) => return internal_error(format!("failed to count messages: {err}")).into_response(),
+    };
+
     let rows = match sqlx::query(
         "SELECT id, session_id, role, content, created_at
-         FROM (
-             SELECT id, session_id, role, content, created_at
-             FROM messages
-             WHERE session_id = ?
-             ORDER BY created_at DESC, id DESC
-             LIMIT 10
-         ) latest
-         ORDER BY created_at ASC, id ASC",
+         FROM messages
+         WHERE session_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?
+         OFFSET ?",
     )
     .bind(&id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(pool.as_ref())
     .await
     {
@@ -113,8 +171,9 @@ async fn get_session_messages(
         Err(err) => return internal_error(format!("failed to list messages: {err}")).into_response(),
     };
 
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
+    let has_more = rows.len() > MESSAGE_PAGE_SIZE;
+    let mut items = Vec::with_capacity(rows.len().min(MESSAGE_PAGE_SIZE));
+    for row in rows.into_iter().take(MESSAGE_PAGE_SIZE) {
         let item = match map_message_row(&row) {
             Ok(item) => item,
             Err(err) => return internal_error(format!("failed to decode message row: {err}")).into_response(),
@@ -122,7 +181,15 @@ async fn get_session_messages(
         items.push(item);
     }
 
-    (StatusCode::OK, Json(items)).into_response()
+    (
+        StatusCode::OK,
+        Json(MessageListResponse {
+            items,
+            has_more,
+            count,
+        }),
+    )
+        .into_response()
 }
 
 async fn delete_session(

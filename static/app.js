@@ -3,9 +3,18 @@ const state = {
   sessionTitle: "欢迎使用 AI 对话",
   sessions: [],
   messages: [],
+  messagesOffset: 0,
+  hasMoreMessages: false,
+  messagesCount: 0,
   searchKeyword: "",
+  appliedSearchKeyword: "",
+  sessionsOffset: 0,
+  hasMoreSessions: false,
+  sessionsCount: 0,
   loadingSessions: false,
+  loadingMoreSessions: false,
   loadingMessages: false,
+  loadingMoreMessages: false,
   sending: false,
   deleting: false,
   contextMenuSessionId: null,
@@ -17,6 +26,7 @@ const els = {
   newChatBtn: document.getElementById("new-chat-btn"),
   searchInput: document.getElementById("search-input"),
   sessionList: document.getElementById("session-list"),
+  messagePanel: document.getElementById("message-panel"),
   messageList: document.getElementById("message-list"),
   emptyState: document.getElementById("empty-state"),
   chatTitle: document.getElementById("chat-title"),
@@ -43,7 +53,7 @@ async function init() {
   bindEvents();
   hydrateFromUrl();
   render();
-  await loadSessions();
+  await loadSessions({ reset: true });
   if (state.sessionId) {
     await selectSession(state.sessionId, { syncUrl: false });
   }
@@ -64,8 +74,16 @@ function bindEvents() {
     if (event.key === "Enter") {
       event.preventDefault();
       state.searchKeyword = els.searchInput.value;
-      loadSessions(state.sessionId);
+      applySessionSearch().catch((error) => showStatus(error.message || "搜索失败", "error"));
     }
+  });
+
+  els.sessionList.addEventListener("scroll", () => {
+    maybeLoadMoreSessions().catch((error) => showStatus(error.message || "加载更多失败", "error"));
+  });
+
+  els.messagePanel.addEventListener("scroll", () => {
+    maybeLoadMoreMessages().catch((error) => showStatus(error.message || "加载更多消息失败", "error"));
   });
 
   els.chatForm.addEventListener("submit", async (event) => {
@@ -126,17 +144,54 @@ function bindEvents() {
   });
 }
 
-async function loadSessions(selectId) {
-  const keyword = state.searchKeyword.trim();
-  const url = keyword
-    ? `/api/sessions?keyword=${encodeURIComponent(keyword)}`
-    : "/api/sessions";
+async function applySessionSearch() {
+  state.appliedSearchKeyword = state.searchKeyword.trim();
+  await loadSessions({ reset: true, selectId: state.sessionId });
+}
+
+async function maybeLoadMoreSessions() {
+  if (state.loadingSessions || state.loadingMoreSessions || !state.hasMoreSessions) {
+    return;
+  }
+  const nearBottom =
+    els.sessionList.scrollTop + els.sessionList.clientHeight >= els.sessionList.scrollHeight - 24;
+  if (!nearBottom) {
+    return;
+  }
+  await loadSessions({ append: true, selectId: state.sessionId });
+}
+
+async function loadSessions(options = {}) {
+  const { reset = false, append = false, selectId } = options;
+  const keyword = state.appliedSearchKeyword.trim();
+  const offset = append ? state.sessionsOffset : 0;
+  const params = new URLSearchParams();
+  if (keyword) {
+    params.set("keyword", keyword);
+  }
+  params.set("offset", String(offset));
+  const url = `/api/sessions?${params.toString()}`;
   let errorMessage = "";
-  state.loadingSessions = true;
-  render();
+  if (append) {
+    state.loadingMoreSessions = true;
+    renderSessions();
+  } else {
+    state.loadingSessions = true;
+    state.loadingMoreSessions = false;
+    if (reset) {
+      state.sessions = [];
+      state.sessionsOffset = 0;
+      state.hasMoreSessions = false;
+    }
+    render();
+  }
   try {
     const response = await fetchJson(url);
-    state.sessions = Array.isArray(response) ? response : [];
+    const items = Array.isArray(response?.items) ? response.items : [];
+    state.sessions = append ? state.sessions.concat(items) : items;
+    state.sessionsOffset = state.sessions.length;
+    state.hasMoreSessions = Boolean(response?.has_more);
+    state.sessionsCount = Number.isFinite(response?.count) ? response.count : state.sessions.length;
     if (selectId) {
       const match = state.sessions.find((item) => item.id === selectId);
       if (match) {
@@ -150,11 +205,20 @@ async function loadSessions(selectId) {
       }
     }
   } catch (error) {
-    state.sessions = [];
+    if (!append) {
+      state.sessions = [];
+      state.sessionsOffset = 0;
+      state.hasMoreSessions = false;
+      state.sessionsCount = 0;
+    }
     errorMessage = error.message || "加载会话失败";
     showStatus(errorMessage, "error");
   } finally {
-    state.loadingSessions = false;
+    if (append) {
+      state.loadingMoreSessions = false;
+    } else {
+      state.loadingSessions = false;
+    }
     if (errorMessage) {
       renderSearch();
       renderSessions(errorMessage);
@@ -174,28 +238,106 @@ async function selectSession(sessionId, options = {}) {
   state.sessionId = sessionId;
   const current = state.sessions.find((item) => item.id === sessionId);
   state.sessionTitle = current ? current.title : "会话详情";
-  state.loadingMessages = true;
-  render();
+  state.messages = [];
+  state.messagesOffset = 0;
+  state.hasMoreMessages = false;
+  state.messagesCount = 0;
+  state.loadingMoreMessages = false;
+  if (syncUrl) {
+    setUrlSessionId(sessionId);
+  }
   try {
-    const messages = await fetchJson(`/api/sessions/${sessionId}/messages`);
-    state.messages = Array.isArray(messages) ? messages : [];
-    if (syncUrl) {
-      setUrlSessionId(sessionId);
-    }
-    render();
-    scrollMessagesToBottom();
+    await loadMessages({ reset: true, scrollToBottom: true });
   } catch (error) {
     if ((error.message || "").includes("session not found")) {
       resetToNewChat();
       showStatus("对话不存在，已回到新建会话", "error");
       return;
     }
-    state.messages = [];
     showStatus(error.message || "加载会话消息失败", "error");
-    render();
-  } finally {
-    state.loadingMessages = false;
+  }
+}
+
+async function maybeLoadMoreMessages() {
+  if (!state.sessionId || state.loadingMessages || state.loadingMoreMessages || !state.hasMoreMessages) {
+    return;
+  }
+  if (els.messagePanel.scrollTop > 24) {
+    return;
+  }
+  const previousScrollHeight = els.messagePanel.scrollHeight;
+  const previousScrollTop = els.messagePanel.scrollTop;
+  await loadMessages({
+    append: true,
+    preserveScroll: {
+      top: previousScrollTop,
+      height: previousScrollHeight,
+    },
+  });
+}
+
+async function loadMessages(options = {}) {
+  const { reset = false, append = false, scrollToBottom = false, preserveScroll = null } = options;
+  if (!state.sessionId) {
+    state.messages = [];
+    state.messagesOffset = 0;
+    state.hasMoreMessages = false;
+    state.messagesCount = 0;
     renderMessages();
+    return;
+  }
+  const offset = append ? state.messagesOffset : 0;
+  const url = `/api/sessions/${state.sessionId}/messages?offset=${offset}`;
+  let errorMessage = "";
+  if (append) {
+    state.loadingMoreMessages = true;
+    renderMessages();
+  } else {
+    state.loadingMessages = true;
+    state.loadingMoreMessages = false;
+    if (reset) {
+      state.messages = [];
+      state.messagesOffset = 0;
+      state.hasMoreMessages = false;
+      state.messagesCount = 0;
+    }
+    render();
+  }
+  try {
+    const response = await fetchJson(url);
+    const items = Array.isArray(response?.items) ? response.items.slice().reverse() : [];
+    state.messages = append ? items.concat(state.messages) : items;
+    state.messagesOffset = state.messages.length;
+    state.hasMoreMessages = Boolean(response?.has_more);
+    state.messagesCount = Number.isFinite(response?.count) ? response.count : state.messages.length;
+  } catch (error) {
+    if (!append) {
+      state.messages = [];
+      state.messagesOffset = 0;
+      state.hasMoreMessages = false;
+      state.messagesCount = 0;
+    }
+    errorMessage = error.message || "加载会话消息失败";
+    throw error;
+  } finally {
+    if (append) {
+      state.loadingMoreMessages = false;
+      renderMessages(errorMessage);
+      if (!errorMessage && preserveScroll) {
+        const delta = els.messagePanel.scrollHeight - preserveScroll.height;
+        els.messagePanel.scrollTop = preserveScroll.top + delta;
+      }
+      return;
+    }
+    state.loadingMessages = false;
+    if (errorMessage) {
+      render();
+      return;
+    }
+    render();
+    if (scrollToBottom) {
+      scrollMessagesToBottom();
+    }
   }
 }
 
@@ -233,7 +375,7 @@ async function sendMessage() {
     if (state.sessionId) {
       setUrlSessionId(state.sessionId);
     }
-    await loadSessions(state.sessionId);
+    await loadSessions({ reset: true, selectId: state.sessionId });
     if (state.sessionId) {
       await selectSession(state.sessionId, { syncUrl: false });
     }
@@ -260,7 +402,7 @@ async function deleteSession(sessionId) {
     if (state.sessionId === sessionId) {
       resetToNewChat();
     }
-    await loadSessions();
+    await loadSessions({ reset: true });
     state.deleting = false;
     closeDeleteModal(true);
     showStatus("会话已删除", "success");
@@ -301,7 +443,7 @@ function renderSessions(errorMessage) {
   }
 
   if (state.sessions.length === 0) {
-    els.sessionList.innerHTML = state.searchKeyword.trim()
+    els.sessionList.innerHTML = state.appliedSearchKeyword
       ? '<div class="empty-list">没有匹配的历史会话。</div>'
       : '<div class="empty-list">暂无会话，点击“新建会话”开始。</div>';
     return;
@@ -325,6 +467,13 @@ function renderSessions(errorMessage) {
     });
     els.sessionList.appendChild(item);
   });
+
+  if (state.loadingMoreSessions) {
+    const loading = document.createElement("div");
+    loading.className = "loading-text";
+    loading.textContent = "加载更多中...";
+    els.sessionList.appendChild(loading);
+  }
 }
 
 function renderMessages() {
@@ -339,6 +488,13 @@ function renderMessages() {
     return;
   }
   els.emptyState.classList.add("hidden");
+
+  if (state.loadingMoreMessages) {
+    const loading = document.createElement("div");
+    loading.className = "loading-text";
+    loading.textContent = "加载更多消息中...";
+    els.messageList.appendChild(loading);
+  }
 
   state.messages.forEach((message) => {
     const row = document.createElement("div");
@@ -366,7 +522,7 @@ function renderComposer() {
 
 function renderHeaderActions() {
   els.headerDeleteBtn.classList.toggle("hidden", !state.sessionId);
-  els.headerDeleteBtn.disabled = state.deleting || state.loadingMessages;
+  els.headerDeleteBtn.disabled = state.deleting || state.loadingMessages || state.loadingMoreMessages;
 }
 
 function openContextMenu(x, y, sessionId) {
@@ -395,8 +551,7 @@ function closeDeleteModal(force = false) {
 }
 
 function scrollMessagesToBottom() {
-  const panel = document.getElementById("message-panel");
-  panel.scrollTop = panel.scrollHeight;
+  els.messagePanel.scrollTop = els.messagePanel.scrollHeight;
 }
 
 async function fetchJson(url, options) {
@@ -484,6 +639,11 @@ function resetToNewChat(options = {}) {
   state.sessionId = null;
   state.sessionTitle = "新建会话";
   state.messages = [];
+  state.messagesOffset = 0;
+  state.hasMoreMessages = false;
+  state.messagesCount = 0;
+  state.loadingMessages = false;
+  state.loadingMoreMessages = false;
   hideContextMenu();
   if (!state.deleting) {
     closeDeleteModal();
